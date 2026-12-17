@@ -1,0 +1,153 @@
+name: Mac and Chromebook
+
+# After each new version (a release with the Windows installer on it), this makes the same app for a Mac and for
+# Linux, which is how a Chromebook runs apps, and puts those files on the same release. The app's own files are
+# taken out of the Windows installer, so every version runs exactly the same code.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to make, like 1.10.15
+        required: true
+      upload:
+        description: Put the files on that release (off = only make and try them)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mac-and-chromebook-${{ github.event.release.tag_name || inputs.version }}
+
+env:
+  TAG: ${{ github.event.release.tag_name || format('v{0}', inputs.version) }}
+  UPLOAD: ${{ github.event_name == 'release' || inputs.upload }}
+
+jobs:
+  app:
+    name: Take the app out of the Windows installer
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.files.outputs.version }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${TAG#v}"
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $TAG"; exit 1; }
+          for i in $(seq 1 20); do gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "BuildRoyalePS-Setup-$V.exe" && break; sleep 15; done
+          command -v 7z || sudo apt-get install -y p7zip-full
+          7z x -y -onsis "BuildRoyalePS-Setup-$V.exe" > /dev/null
+          A=$(find nsis -name 'app-64.7z' | head -1); [ -n "$A" ] || { echo "no app in the installer"; exit 1; }
+          7z x -y -oapp "$A" > /dev/null
+          mv app/resources/app.asar app.asar; ls -la app.asar
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: app.asar
+          retention-days: 2
+
+  mac:
+    name: Mac
+    needs: app
+    runs-on: macos-latest
+    env:
+      V: ${{ needs.app.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: app
+          path: build
+      - name: Make the Mac app
+        working-directory: build
+        run: |
+          npm install --no-audit --no-fund
+          node -e "require('@electron/asar').extractAll('app.asar', 'app')"
+          grep -q "\"version\": *\"$V\"" app/package.json || { echo "the installer is not version $V"; exit 1; }
+          sips -z 1024 1024 app/assets/BuildRoyalePS.png --out icon.png
+          npx electron-builder --mac --config builder.json --publish never
+          codesign --verify --deep --strict --verbose=2 dist/mac-arm64/BuildRoyalePS.app
+          mv dist/*-mac-arm64.dmg "BuildRoyalePS-$V-Mac-Apple-chip.dmg"
+          mv dist/*-mac-x64.dmg "BuildRoyalePS-$V-Mac-Intel.dmg"
+          ls -la *.dmg
+      - name: Try it
+        working-directory: build
+        run: |
+          dist/mac-arm64/BuildRoyalePS.app/Contents/MacOS/BuildRoyalePS > run.log 2>&1 &
+          P=$!; sleep 50; screencapture -x mac-shot.png || true
+          if kill -0 $P; then echo "it is still running after 50 s"; kill $P; else echo "it stopped"; cat run.log; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-test
+          path: |
+            build/mac-shot.png
+            build/run.log
+          retention-days: 7
+      - name: Put it on the release
+        if: env.UPLOAD == 'true'
+        working-directory: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" BuildRoyalePS-*-Mac-*.dmg --clobber -R "$GITHUB_REPOSITORY"
+
+  linux:
+    name: Chromebook and Linux
+    needs: app
+    runs-on: ubuntu-latest
+    env:
+      V: ${{ needs.app.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: app
+          path: build
+      - name: Make the Linux app
+        working-directory: build
+        run: |
+          npm install --no-audit --no-fund
+          node -e "require('@electron/asar').extractAll('app.asar', 'app')"
+          grep -q "\"version\": *\"$V\"" app/package.json || { echo "the installer is not version $V"; exit 1; }
+          npx electron-builder --linux --config builder.json --publish never
+          for f in dist/*.deb dist/*.AppImage; do
+            case "$f" in *arm64*|*aarch64*) a=ARM;; *) a=x64;; esac
+            case "$f" in *.deb) n="BuildRoyalePS-$V-Chromebook-Linux-$a.deb";; *) n="BuildRoyalePS-$V-Linux-$a.AppImage";; esac
+            mv "$f" "$n"
+          done
+          ls -la *.deb *.AppImage
+          dpkg-deb -I "BuildRoyalePS-$V-Chromebook-Linux-x64.deb" | sed -n '1,20p'
+      - name: Try it
+        working-directory: build
+        run: |
+          command -v xvfb-run || sudo apt-get install -y xvfb
+          xvfb-run -a -s "-screen 0 1600x900x24" bash -c '
+            dist/linux-unpacked/buildroyaleps --no-sandbox > run.log 2>&1 &
+            P=$!; sleep 50; (command -v import && import -window root linux-shot.png) || true
+            if kill -0 $P; then echo "it is still running after 50 s"; kill $P; else echo "it stopped"; cat run.log; exit 1; fi'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-test
+          path: |
+            build/linux-shot.png
+            build/run.log
+          retention-days: 7
+      - name: Put it on the release
+        if: env.UPLOAD == 'true'
+        working-directory: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" BuildRoyalePS-*-Chromebook-Linux-*.deb BuildRoyalePS-*-Linux-x64.AppImage --clobber -R "$GITHUB_REPOSITORY"

@@ -1,0 +1,8 @@
+{
+  "name": "buildroyaleps-mac-linux-build",
+  "private": true,
+  "description": "Makes the Mac and Linux (Chromebook) versions of BuildRoyalePS from the app files in its Windows installer",
+  "devDependencies": {
+    "electron-builder": "26.18.0"
+  }
+}
