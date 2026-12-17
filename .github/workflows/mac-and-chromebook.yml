@@ -135,9 +135,10 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y "./BuildRoyalePS-$V-Chromebook-Linux-x64.deb"
           A=$(dpkg -L buildroyaleps | grep -m1 '^/opt/.*/buildroyaleps$'); echo "installed: $A"; ls -la "$(dirname "$A")/chrome-sandbox"
           command -v xvfb-run || sudo apt-get install -y xvfb
+          command -v import || sudo apt-get install -y -qq imagemagick > /dev/null
           A="$A" xvfb-run -a -s "-screen 0 1600x900x24" bash -c '
             "$A" > run.log 2>&1 &
-            P=$!; sleep 50; ffmpeg -loglevel error -f x11grab -video_size 1600x900 -i "$DISPLAY" -frames:v 1 linux-shot.png || true
+            P=$!; sleep 50; import -window root linux-shot.png || true
             if kill -0 $P; then echo "it is still running after 50 s"; kill $P; else echo "it stopped"; cat run.log; exit 1; fi'
       - uses: actions/upload-artifact@v4
         if: always()
